@@ -44,19 +44,23 @@ def map_ebay_type_to_ts(ebay_type: str, occurrence: str) -> tuple[str, bool]:
     # Clean up the type string
     ebay_type = ebay_type.strip()
 
-    # Standard/primitive type mappings
+    # Standard/primitive type mappings (eBay XML Schema to TypeScript)
+    # All keys are lowercase since we do .lower() lookup
     type_map = {
         'string': 'string',
         'int': 'number',
         'integer': 'number',
-        'long': 'number',
+        'long': 'bigint',  # 64-bit integer
         'double': 'number',
         'float': 'number',
         'boolean': 'boolean',
-        'dateTime': 'string',  # ISO date string
+        'datetime': 'string',  # ISO 8601 datetime
         'date': 'string',
+        'time': 'string',  # ISO 8601 time
+        'duration': 'string',  # ISO 8601 duration
         'token': 'string',
-        'anyURI': 'string',
+        'anyuri': 'string',
+        'base64binary': 'string',  # Base64 encoded binary
         'decimal': 'number',
     }
 
@@ -194,7 +198,8 @@ def is_primitive_type(ebay_type: str) -> bool:
         ebay_type = match.group(1).strip()
 
     primitive_types = {'string', 'int', 'integer', 'long', 'double', 'float',
-                      'boolean', 'dateTime', 'date', 'token', 'anyURI', 'decimal'}
+                      'boolean', 'datetime', 'date', 'time', 'duration',
+                      'token', 'anyuri', 'base64binary', 'decimal'}
 
     return ebay_type.lower() in primitive_types
 
@@ -249,50 +254,63 @@ def collect_custom_types(tree: Dict[str, Any]) -> set:
     return custom_types
 
 
-def resolve_enum_types(custom_types: set, base_url: str = "https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/") -> Dict[str, List[str]]:
+def resolve_type_definitions(custom_types: set, base_url: str = "https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/") -> Dict[str, Dict]:
     """
-    Resolve custom types to enum values by fetching type definition pages.
+    Resolve custom types by fetching type definition pages.
+    Can resolve both enums and structured types.
 
     Args:
         custom_types: Set of custom type names
         base_url: Base URL for eBay documentation
 
     Returns:
-        Dict mapping type name to list of enum values (only for enum types)
+        Dict mapping type name to type definition:
+        - For enums: {"kind": "enum", "values": [...]}
+        - For structs: {"kind": "struct", "fields": [...]}
     """
-    # Import fetch_enum_values from scraper
+    # Import fetch_type_definition from scraper
     import sys
     import os
     # Add current directory to path to import scraper
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from scraper import fetch_enum_values
+    from scraper import fetch_type_definition
 
-    enum_map = {}
+    type_map = {}
     total = len(custom_types)
 
-    print(f"\nResolving {total} custom types to check for enums...")
+    print(f"\nResolving {total} custom types...")
 
     for i, type_name in enumerate(sorted(custom_types), 1):
         print(f"  [{i}/{total}] Checking {type_name}...", end=' ')
 
-        enum_values = fetch_enum_values(type_name, base_url)
+        type_def = fetch_type_definition(type_name, base_url)
 
-        if enum_values:
-            enum_map[type_name] = enum_values
-            print(f"✓ Found enum with {len(enum_values)} values")
+        if type_def:
+            kind = type_def.get("kind")
+            if kind == "enum":
+                type_map[type_name] = type_def
+                print(f"✓ Enum with {len(type_def['values'])} values")
+            elif kind == "struct":
+                type_map[type_name] = type_def
+                print(f"✓ Struct with {len(type_def['fields'])} fields")
+            else:
+                print("✗")
         else:
             print("✗")
 
-    print(f"\nResolved {len(enum_map)} enum types out of {total} custom types")
+    enum_count = sum(1 for v in type_map.values() if v.get("kind") == "enum")
+    struct_count = sum(1 for v in type_map.values() if v.get("kind") == "struct")
+    print(f"\nResolved {len(type_map)} types: {enum_count} enums, {struct_count} structs")
 
-    return enum_map
+    return type_map
 
 
 def generate_typescript_from_tree(
     tree: Dict[str, Any],
     indent: int = 2,
     add_comments: bool = True,
-    enum_map: Optional[Dict[str, List[str]]] = None
+    type_map: Optional[Dict[str, Dict]] = None,
+    common_types: Optional[set] = None
 ) -> List[str]:
     """
     Generate TypeScript interface lines from tree structure.
@@ -301,6 +319,8 @@ def generate_typescript_from_tree(
         tree: Tree structure of fields
         indent: Current indentation level (number of spaces)
         add_comments: Whether to add JSDoc comments
+        type_map: Optional mapping of type names to definitions (enums or structs)
+        common_types: Optional set of type names that are imported from common
 
     Returns:
         List of TypeScript lines
@@ -343,7 +363,7 @@ def generate_typescript_from_tree(
         if children:
             lines.append(f'{indent_str}{normalized_name}{optional_marker}: {{')
             # Recursively generate children
-            child_lines = generate_typescript_from_tree(children, indent + 2, add_comments, enum_map)
+            child_lines = generate_typescript_from_tree(children, indent + 2, add_comments, type_map, common_types)
             lines.extend(child_lines)
             lines.append(f'{indent_str}}};')
         else:
@@ -354,12 +374,18 @@ def generate_typescript_from_tree(
                 # Field has attributes - generate object type or union type
                 base_type, _ = map_ebay_type_to_ts(ebay_type, occurrence)
 
-                # Check if base type is in enum_map
-                if not base_type and enum_map:
+                # Check if base type is a common type first
+                if not base_type:
                     base_type_name = re.sub(r'\s*\(.*\)\s*', '', ebay_type).strip()
-                    if base_type_name in enum_map:
-                        enum_values = enum_map[base_type_name]
-                        base_type = ' | '.join(f"'{v}'" for v in enum_values)
+                    if common_types and base_type_name in common_types:
+                        # Use common type by reference
+                        base_type = base_type_name
+                    elif type_map and base_type_name in type_map:
+                        # Check type_map for inline expansion
+                        type_def = type_map[base_type_name]
+                        if type_def.get("kind") == "enum":
+                            enum_values = type_def["values"]
+                            base_type = ' | '.join(f"'{v}'" for v in enum_values)
 
                 base_type_str = base_type or 'any'
 
@@ -368,12 +394,18 @@ def generate_typescript_from_tree(
                 for attr in attributes:
                     attr_type, _ = map_ebay_type_to_ts(attr['type'], attr['occurrence'])
 
-                    # Check if attribute type is in enum_map
-                    if not attr_type and enum_map:
+                    # Check if attribute type is a common type first
+                    if not attr_type:
                         attr_type_name = re.sub(r'\s*\(.*\)\s*', '', attr['type']).strip()
-                        if attr_type_name in enum_map:
-                            enum_values = enum_map[attr_type_name]
-                            attr_type = ' | '.join(f"'{v}'" for v in enum_values)
+                        if common_types and attr_type_name in common_types:
+                            # Use common type by reference
+                            attr_type = attr_type_name
+                        elif type_map and attr_type_name in type_map:
+                            # Check type_map for inline expansion
+                            type_def = type_map[attr_type_name]
+                            if type_def.get("kind") == "enum":
+                                enum_values = type_def["values"]
+                                attr_type = ' | '.join(f"'{v}'" for v in enum_values)
 
                     attr_type_str = attr_type or 'any'
                     attr_fields.append(f"{attr['name']}: {attr_type_str}")
@@ -392,13 +424,46 @@ def generate_typescript_from_tree(
                 # No attributes - normal type assignment
                 ts_type, _ = map_ebay_type_to_ts(ebay_type, occurrence)
 
-                if not ts_type and enum_map:
-                    # Check if we have enum values for this type
+                # Check common types first, then type_map for enum or struct definitions
+                if not ts_type:
                     base_type_name = re.sub(r'\s*\(.*\)\s*', '', ebay_type).strip()
-                    if base_type_name in enum_map:
-                        # Generate TypeScript union type from enum values
-                        enum_values = enum_map[base_type_name]
-                        ts_type = ' | '.join(f"'{v}'" for v in enum_values)
+
+                    # Priority 1: Check if it's a common type
+                    if common_types and base_type_name in common_types:
+                        # Use common type by reference
+                        ts_type = base_type_name
+                    # Priority 2: Check type_map for inline expansion
+                    elif type_map and base_type_name in type_map:
+                        type_def = type_map[base_type_name]
+
+                        if type_def.get("kind") == "enum":
+                            # Generate TypeScript union type from enum values
+                            enum_values = type_def["values"]
+                            ts_type = ' | '.join(f"'{v}'" for v in enum_values)
+                        elif type_def.get("kind") == "struct":
+                            # Generate nested object from struct fields
+                            struct_fields = type_def["fields"]
+                            field_lines = []
+                            for field in struct_fields:
+                                field_name = field["name"]
+                                field_type_str = field["type"]
+                                # Map the field type
+                                field_ts_type, field_optional = map_ebay_type_to_ts(field_type_str, "")
+                                if not field_ts_type:
+                                    # Check if field type is a common type
+                                    if common_types and field_type_str in common_types:
+                                        field_ts_type = field_type_str
+                                    # Check if field type is also in type_map
+                                    elif type_map and field_type_str in type_map:
+                                        field_type_def = type_map[field_type_str]
+                                        if field_type_def.get("kind") == "enum":
+                                            field_ts_type = ' | '.join(f"'{v}'" for v in field_type_def["values"])
+                                        else:
+                                            field_ts_type = 'any'
+                                    else:
+                                        field_ts_type = 'any'
+                                field_lines.append(f"{field_name}?: {field_ts_type}")
+                            ts_type = '{ ' + '; '.join(field_lines) + '; }'
 
                 if ts_type:
                     lines.append(f'{indent_str}{normalized_name}{optional_marker}: {ts_type};')
@@ -407,6 +472,62 @@ def generate_typescript_from_tree(
                     lines.append(f'{indent_str}{normalized_name}{optional_marker}: any;')
 
     return lines
+
+
+def collect_used_types(tree: Dict[str, Any], type_map: Optional[Dict[str, Dict]], common_types: set) -> set:
+    """
+    Collect which common types are actually used in the tree.
+
+    Args:
+        tree: Tree structure of fields
+        type_map: Optional mapping of type names to definitions
+        common_types: Set of available common type names
+
+    Returns:
+        Set of common type names that are used
+    """
+    used = set()
+
+    def traverse(node):
+        if isinstance(node, dict):
+            # Check if this node has a type
+            if 'type' in node and node['type']:
+                type_name = node['type'].strip()
+                # Extract base type name (e.g., "AmountType(double)" -> "AmountType")
+                base_type = re.sub(r'\s*\(.*\)\s*', '', type_name).strip()
+
+                # Check if it's a common type
+                if base_type in common_types:
+                    used.add(base_type)
+
+            # Check attributes
+            if 'attributes' in node:
+                for attr in node['attributes']:
+                    attr_type = attr.get('type', '').strip()
+                    if attr_type:
+                        base_type = re.sub(r'\s*\(.*\)\s*', '', attr_type).strip()
+                        if base_type in common_types:
+                            used.add(base_type)
+
+            # Recurse into children
+            if 'children' in node and isinstance(node['children'], dict):
+                for child in node['children'].values():
+                    traverse(child)
+
+    # Traverse the entire tree
+    for node in tree.values():
+        traverse(node)
+
+    # Also check types referenced in struct definitions from type_map
+    if type_map:
+        for type_def in type_map.values():
+            if type_def.get('kind') == 'struct':
+                for field in type_def.get('fields', []):
+                    field_type = field.get('type', '').strip()
+                    if field_type in common_types:
+                        used.add(field_type)
+
+    return used
 
 
 def generate_interface_name(url: str, default: str = 'EbayApiResponse') -> str:
@@ -434,7 +555,8 @@ def generate_typescript_interface(
     data: List[Dict[str, str]],
     interface_name: str = 'EbayApiResponse',
     url: Optional[str] = None,
-    enum_map: Optional[Dict[str, List[str]]] = None
+    type_map: Optional[Dict[str, Dict]] = None,
+    common_types: Optional[set] = None
 ) -> str:
     """
     Generate TypeScript interface from table data.
@@ -443,7 +565,8 @@ def generate_typescript_interface(
         data: List of dictionaries containing table data
         interface_name: Name of the TypeScript interface
         url: Optional URL to include as a comment
-        enum_map: Optional mapping of type names to enum values
+        type_map: Optional mapping of type names to type definitions (enums or structs)
+        common_types: Optional set of type names that should be imported from './common'
 
     Returns:
         TypeScript interface as a string
@@ -454,13 +577,28 @@ def generate_typescript_interface(
     if url:
         lines.append(f'// {url}')
 
-    lines.append(f'export interface {interface_name} {{')
-
     # Build tree from data
     tree = build_tree(data)
 
+    # Collect types used in this interface
+    used_common_types = set()
+    if common_types:
+        used_common_types = collect_used_types(tree, type_map, common_types)
+
+    # Always import StandardOutputFields since we extend it
+    used_common_types.add('StandardOutputFields')
+
+    # Add import statement if we're using any common types
+    if used_common_types:
+        import_list = ', '.join(sorted(used_common_types))
+        lines.append(f"import type {{ {import_list} }} from './common';")
+        lines.append('')
+
+    # Interface extends StandardOutputFields
+    lines.append(f'export interface {interface_name} extends StandardOutputFields {{')
+
     # Generate TypeScript from tree (no comments)
-    type_lines = generate_typescript_from_tree(tree, indent=2, add_comments=False, enum_map=enum_map)
+    type_lines = generate_typescript_from_tree(tree, indent=2, add_comments=False, type_map=type_map, common_types=common_types)
     lines.extend(type_lines)
 
     lines.append('}')
@@ -478,7 +616,7 @@ def main():
     parser.add_argument('--output', '-o', help='Output TypeScript file')
     parser.add_argument('--interface-name', '-n', help='Interface name')
     parser.add_argument('--url', help='Original URL (used to infer interface name and add as comment)')
-    parser.add_argument('--resolve-enums', action='store_true', help='Resolve custom types to enums by fetching type definition pages (slower)')
+    parser.add_argument('--no-resolve', action='store_true', help='Skip resolving custom types (faster but less accurate)')
 
     args = parser.parse_args()
 
@@ -501,15 +639,28 @@ def main():
     else:
         interface_name = 'EbayApiResponse'
 
-    # Resolve enums if requested
-    enum_map = None
-    if args.resolve_enums:
+    # Define common types (types that exist in common.ts and should be imported)
+    # TODO: Could be loaded from a config file or parsed from common.ts
+    common_types = {
+        'StandardOutputFields',
+        'CountryCodeType',
+        'CurrencyCodeType',
+        'AddressType',
+        'DaysCodeType',
+    }
+
+    # Resolve types by default (unless --no-resolve is specified)
+    type_map = None
+    if not args.no_resolve:
         # Build tree to collect custom types
         tree = build_tree(data)
         custom_types = collect_custom_types(tree)
 
+        # Remove common types from custom types to avoid duplicate resolution
+        custom_types = custom_types - common_types
+
         if custom_types:
-            enum_map = resolve_enum_types(custom_types)
+            type_map = resolve_type_definitions(custom_types)
         else:
             print("No custom types found to resolve")
 
@@ -518,7 +669,8 @@ def main():
         data,
         interface_name=interface_name,
         url=args.url,
-        enum_map=enum_map
+        type_map=type_map,
+        common_types=common_types
     )
 
     # Determine output path

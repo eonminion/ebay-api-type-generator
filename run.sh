@@ -8,7 +8,7 @@ DEBUG=""
 OUTPUT_JSON="table_data.json"
 OUTPUT_TS=""
 INTERFACE_NAME=""
-RESOLVE_ENUMS=""
+NO_RESOLVE=""
 
 # Parse arguments
 URL=""
@@ -21,12 +21,12 @@ show_usage() {
     echo "  --output-json FILE     JSON output file (default: table_data.json)"
     echo "  --output-ts FILE       TypeScript output file (auto-generated if not specified)"
     echo "  --interface-name NAME  Custom interface name (auto-generated from URL if not specified)"
-    echo "  --resolve-enums        Resolve custom types to enums (fetches type definition pages, slower)"
+    echo "  --no-resolve           Skip resolving custom types (faster but less accurate)"
     echo "  --help                 Show this help message"
     echo ""
     echo "Example:"
     echo "  $0 'https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/GetSellerList.html#Output' --debug"
-    echo "  $0 'https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/GetSellerList.html#Output' --resolve-enums"
+    echo "  $0 'https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/GetSellerList.html#Output' --no-resolve"
 }
 
 # Parse command line arguments
@@ -48,8 +48,8 @@ while [[ $# -gt 0 ]]; do
             INTERFACE_NAME="$2"
             shift 2
             ;;
-        --resolve-enums)
-            RESOLVE_ENUMS="--resolve-enums"
+        --no-resolve)
+            NO_RESOLVE="--no-resolve"
             shift
             ;;
         --help)
@@ -103,8 +103,8 @@ GEN_ARGS="$OUTPUT_JSON --output $OUTPUT_TS --url $URL"
 if [ -n "$INTERFACE_NAME" ]; then
     GEN_ARGS="$GEN_ARGS --interface-name $INTERFACE_NAME"
 fi
-if [ -n "$RESOLVE_ENUMS" ]; then
-    GEN_ARGS="$GEN_ARGS $RESOLVE_ENUMS"
+if [ -n "$NO_RESOLVE" ]; then
+    GEN_ARGS="$GEN_ARGS $NO_RESOLVE"
 fi
 
 python3 generate_types.py $GEN_ARGS

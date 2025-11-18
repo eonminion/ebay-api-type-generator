@@ -8,7 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 import json
 import os
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Any
 
 
 def fetch_table_html(url: str, debug: bool = False) -> Optional[BeautifulSoup]:
@@ -128,16 +128,20 @@ def save_data_to_json(data: List[Dict[str, str]], output_file: str = 'table_data
     print(f"Saved data to {output_file}")
 
 
-def fetch_enum_values(type_name: str, base_url: str = "https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/") -> Optional[List[str]]:
+def fetch_type_definition(type_name: str, base_url: str = "https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/") -> Optional[Dict[str, Any]]:
     """
-    Fetch enum values for a custom eBay type from its type definition page.
+    Fetch type definition for a custom eBay type from its type definition page.
+    Can return either enum values or structured field definitions.
 
     Args:
-        type_name: The eBay type name (e.g., "BuyerProtectionCodeType")
+        type_name: The eBay type name (e.g., "BuyerProtectionCodeType", "ContactHoursDetailsType")
         base_url: Base URL for eBay documentation
 
     Returns:
-        List of enum values if the type is an enumeration, None otherwise
+        Dictionary with type definition:
+        - For enums: {"kind": "enum", "values": ["Value1", "Value2", ...]}
+        - For structs: {"kind": "struct", "fields": [{"name": "FieldName", "type": "FieldType"}, ...]}
+        - None if type definition not found or not parseable
     """
     # Construct URL
     url = f"{base_url}types/{type_name}.html"
@@ -151,35 +155,86 @@ def fetch_enum_values(type_name: str, base_url: str = "https://developer.ebay.co
         if response.status_code != 200:
             return None
 
-        # Check if page contains "Enumeration Values"
-        if "Enumeration Values" not in response.text and "enumeration values" not in response.text.lower():
-            return None
-
         soup = BeautifulSoup(response.text, 'html.parser')
 
-        # Find table at //*[@id="doc"]/table
-        doc_div = soup.find('div', {'id': 'doc'})
-        if not doc_div:
-            # Try alternative: look for any table with enumeration values
-            doc_div = soup
+        # Check if it's an enumeration
+        if "Enumeration Values" in response.text or "enumeration values" in response.text.lower():
+            # Find table at //*[@id="doc"]/table
+            doc_div = soup.find('div', {'id': 'doc'})
+            if not doc_div:
+                doc_div = soup
 
-        table = doc_div.find('table')
-        if not table:
+            table = doc_div.find('table')
+            if not table:
+                return None
+
+            # Extract first column values (enum values)
+            enum_values = []
+            rows = table.find_all('tr')
+
+            # Skip header row(s) and extract first column
+            for row in rows[1:]:  # Skip first row (likely header)
+                cols = row.find_all('td')
+                if cols and len(cols) > 0:
+                    enum_value = cols[0].get_text(strip=True)
+                    if enum_value:
+                        enum_values.append(enum_value)
+
+            if enum_values:
+                return {"kind": "enum", "values": enum_values}
             return None
 
-        # Extract first column values (enum values)
-        enum_values = []
-        rows = table.find_all('tr')
+        # Check if it has "Fields" section (structured type)
+        if "Fields" in response.text or "fields" in response.text.lower():
+            # Look for field definitions - they're typically in a list or paragraph format
+            # Format: "FieldName ( FieldType )"
 
-        # Skip header row(s) and extract first column
-        for row in rows[1:]:  # Skip first row (likely header)
-            cols = row.find_all('td')
-            if cols and len(cols) > 0:
-                enum_value = cols[0].get_text(strip=True)
-                if enum_value:
-                    enum_values.append(enum_value)
+            # Get text content - try doc div first, otherwise use whole page
+            doc_div = soup.find('div', {'id': 'doc'})
+            if doc_div:
+                text_content = doc_div.get_text()
+            else:
+                text_content = soup.get_text()
 
-        return enum_values if enum_values else None
+            # Extract field definitions using regex
+            # Pattern: FieldName ( FieldType )
+            import re
+            field_pattern = re.compile(r'([A-Z][A-Za-z0-9]*)\s*\(\s*([^)]+)\s*\)')
+
+            # Find the "Fields" section and extract fields after it
+            fields_index = text_content.find("Fields")
+            if fields_index < 0:
+                return None
+
+            # Search for fields after the "Fields" header (next 2000 chars should be enough)
+            search_text = text_content[fields_index:fields_index+2000]
+
+            fields = []
+            seen = set()  # Track seen fields to avoid duplicates
+
+            for match in field_pattern.finditer(search_text):
+                field_name = match.group(1).strip()
+                field_type = match.group(2).strip()
+
+                # Skip if we've already seen this field (appears multiple times on page)
+                if field_name in seen:
+                    continue
+
+                # Skip if it looks like it's part of a sentence or description
+                # Only include if field_name starts with uppercase (eBay convention)
+                if field_name and field_name[0].isupper() and field_type:
+                    fields.append({
+                        "name": field_name,
+                        "type": field_type
+                    })
+                    seen.add(field_name)
+
+            if fields:
+                return {"kind": "struct", "fields": fields}
+            return None
+
+        # Type definition exists but we can't parse it
+        return None
 
     except requests.RequestException as e:
         # Silently fail - this is expected for types that don't have definition pages
@@ -188,6 +243,24 @@ def fetch_enum_values(type_name: str, base_url: str = "https://developer.ebay.co
         # Log unexpected errors but don't fail
         print(f"  Warning: Error fetching {type_name}: {e}")
         return None
+
+
+# Keep old function for backward compatibility
+def fetch_enum_values(type_name: str, base_url: str = "https://developer.ebay.com/Devzone/XML/docs/Reference/eBay/") -> Optional[List[str]]:
+    """
+    Fetch enum values for a custom eBay type (backward compatibility wrapper).
+
+    Args:
+        type_name: The eBay type name
+        base_url: Base URL for eBay documentation
+
+    Returns:
+        List of enum values if the type is an enumeration, None otherwise
+    """
+    result = fetch_type_definition(type_name, base_url)
+    if result and result.get("kind") == "enum":
+        return result.get("values")
+    return None
 
 
 def main():
