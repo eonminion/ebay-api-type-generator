@@ -1,0 +1,22 @@
+# Debug files
+debug_page.html
+
+# Generated data
+table_data.json
+
+# Generated TypeScript files
+types/*.ts
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+
+# OS files
+.DS_Store
+Thumbs.db
